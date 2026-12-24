@@ -39,14 +39,121 @@ export async function loadLoop(path: string): Promise<LoopConfig> {
     return config;
 }
 
-/** A comment, or a string, which the comment scan keeps whole so a `//` inside it starts no comment. */
-const COMMENT = /("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
 /**
- * A static import or re-export of a relative path, at the start of a line or after a `;`: `import './a.mts'`,
- * `import { a } from './a.mts'`, or `export * from './a.mts'`. An `import` inside a string, such as a stylesheet
- * line, isn't one, and neither is a path in an `export const`.
+ * The relative paths that `code` imports statically: `import './a.mts'`, `import { a } from './a.mts'`,
+ * `import type { A } from './a.mts'`, `export * from './a.mts'`, or `export { a } from './a.mts'`. An `import` inside a
+ * string, a template literal, a comment, or a regex literal, such as a stylesheet line, isn't one, and neither is a
+ * path in an `export const` or a dynamic `import()`.
  */
-const IMPORT = /(?:^|;)\s*(?:import|export)\s+(?:[\w$*{}\s,]+?\s+from\s+)?['"](\.{1,2}\/[^'"]+)['"]/gm;
+function importsOf(code: string): string[] {
+    const parts = scan(code);
+    const paths: string[] = [];
+    for (let i = 0; i < parts.length; i++) {
+        const t = parts[i];
+        if ((t !== 'import' && t !== 'export') || parts[i - 1] === '.') continue;
+        // The clause before `from`: names, `type`, `as`, `*`, `,`, and a `{ … }` that only `from` can follow. `import './a.mts'` has none.
+        let j = i + 1;
+        if (t === 'export' || !isString(parts[j])) {
+            while (j < parts.length && parts[j] !== 'from' && parts[j - 1] !== '}' && (NAME.test(parts[j][0]) || '*,{}'.includes(parts[j]))) j++;
+            if (parts[j] !== 'from') continue;
+            j++;
+        }
+        const path = isString(parts[j]) ? parts[j].slice(1) : '';
+        if (/^\.{1,2}\//.test(path)) paths.push(path);
+    }
+    return paths;
+}
+
+/** A string part: its quote, then its text, which can't be confused with a name or a punctuator. */
+const isString = (t: string | undefined): t is string => t !== undefined && (t[0] === '"' || t[0] === "'");
+/** A character of a name or a number. */
+const NAME = /[\p{ID_Continue}$\u200c\u200d]/u;
+/** Names after which an expression starts, so a `/` after one starts a regex literal. */
+const BEFORE_EXPRESSION = new Set(['await', 'case', 'delete', 'do', 'else', 'in', 'instanceof', 'new', 'of', 'return', 'throw', 'typeof', 'void', 'yield']);
+
+/**
+ * The parts of `code`, enough to find its imports: each name or number, each punctuator as one character, and
+ * each string as its quote and text. Comments, template literals, and regex literals are skipped, a template's
+ * `${…}` scanned as code.
+ *
+ * A `/` that starts no comment starts a regex literal unless it follows the end of an operand: a name other than a
+ * keyword in BEFORE_EXPRESSION, a number, a string, a template literal, a regex literal, `)`, `]`, or `}`. After an
+ * operand it is a division, so `a / b / c` divides twice. The rule needs no parser, and it errs in rare cases: a
+ * regex literal right after the `)` of `if (…)`, `while (…)`, or `for (…)`, or after a block's `}`, reads as a
+ * division; a division after a postfix `++` or `--`, or after TypeScript's non-null `!`, reads as a regex literal.
+ * A string and a regex literal end at the end of their line, so such an error stays on its line, unless the text
+ * read wrongly holds a backtick or a `/*`.
+ */
+function scan(code: string): string[] {
+    const parts: string[] = [];
+    // One entry per open `{`: true for a template's `${`, whose `}` resumes the template.
+    const braces: boolean[] = [];
+    let operand = false;
+    let i = code.startsWith('#!') ? code.indexOf('\n') >>> 0 : 0;
+    /** Skip a template literal's text from `i`, up to its closing backtick or the next `${`. */
+    const template = () => {
+        while (i < code.length && code[i] !== '`') {
+            if (code[i] === '\\') i++;
+            else if (code[i] === '$' && code[i + 1] === '{') {
+                braces.push(true);
+                i += 2;
+                operand = false;
+                return;
+            }
+            i++;
+        }
+        i++;
+        parts.push('`');
+        operand = true;
+    };
+    while (i < code.length) {
+        const c = code[i];
+        if (/\s/.test(c)) i++;
+        else if (c === '/' && code[i + 1] === '/') i = code.indexOf('\n', i) >>> 0;
+        else if (c === '/' && code[i + 1] === '*') i = (code.indexOf('*/', i + 2) >>> 0) + 2;
+        else if (c === '"' || c === "'") {
+            let j = i + 1;
+            while (j < code.length && code[j] !== c && code[j] !== '\n') j += code[j] === '\\' ? 2 : 1;
+            parts.push(c + code.slice(i + 1, j));
+            i = j + 1;
+            operand = true;
+        } else if (c === '`') {
+            i++;
+            template();
+        } else if (c === '/' && !operand) {
+            let j = i + 1;
+            let inClass = false;
+            while (j < code.length && code[j] !== '\n' && (inClass || code[j] !== '/')) {
+                if (code[j] === '\\') j++;
+                else if (code[j] === '[') inClass = true;
+                else if (code[j] === ']') inClass = false;
+                j++;
+            }
+            j++;
+            while (j < code.length && NAME.test(code[j])) j++;
+            parts.push('/');
+            i = j;
+            operand = true;
+        } else if (NAME.test(c)) {
+            let j = i + 1;
+            while (j < code.length && NAME.test(code[j])) j++;
+            const name = code.slice(i, j);
+            parts.push(name);
+            i = j;
+            operand = !BEFORE_EXPRESSION.has(name);
+        } else {
+            i++;
+            if (c === '{') braces.push(false);
+            if (c === '}' && braces.pop()) {
+                template();
+                continue;
+            }
+            parts.push(c);
+            operand = c === ')' || c === ']' || c === '}';
+        }
+    }
+    return parts;
+}
 
 /** `entry` and the files it imports with relative static imports, transitively. */
 function configFiles(entry: string): string[] {
@@ -54,10 +161,8 @@ function configFiles(entry: string): string[] {
     const visit = (file: string) => {
         if (seen.has(file)) return;
         seen.add(file);
-        // ponytail: a regex, not a parser; a regex literal that holds a quote or a backtick can hide the imports after it. Use a lexer if a hook module needs one.
-        const code = readFileSync(file, 'utf8').replace(COMMENT, (m, str) => str ?? m.replace(/[^\n]/g, ''));
-        for (const m of code.matchAll(IMPORT)) {
-            const dep = resolve(dirname(file), m[1]);
+        for (const path of importsOf(readFileSync(file, 'utf8'))) {
+            const dep = resolve(dirname(file), path);
             if (statSync(dep, { throwIfNoEntry: false })?.isFile()) visit(dep);
         }
     };

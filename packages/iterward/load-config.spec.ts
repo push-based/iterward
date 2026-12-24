@@ -80,3 +80,48 @@ test('a path that isn\'t a file is skipped', async () => {
     assert.match((await loadLoop(env.path)).sha256, /^[0-9a-f]{64}$/);
     assert.equal(await hashed(env, 'a.mts'), false, 'a file no hook imports is not hashed');
 });
+
+test('an import after a regex literal that holds a quote is followed', async () => {
+    const env = loop("const QUOTE = /\"/; const URL = \"http://x\"; import { q } from './q.mts';\nexport const used = [QUOTE, URL, q];", { 'q.mts': mod('q') });
+    assert.ok(await hashed(env, 'q.mts'), 'q.mts is hashed');
+});
+
+test('an import after a regex literal that holds a backtick is followed', async () => {
+    const env = loop(["const TICK = /`/;", 'const GLOB = `src/*`;', "import { t } from './t.mts';", '/** The end. */', 'export const used = [TICK, GLOB, t];'].join('\n'), { 't.mts': mod('t') });
+    assert.ok(await hashed(env, 't.mts'), 't.mts is hashed');
+});
+
+test('a slash after an operand divides, so a line that divides twice hides no import', async () => {
+    // Read as a regex literal, any of these slashes would run to the quoted slash after it and hide the import.
+    const env = loop([
+        'const n = 6;',
+        "export const ratio = n / 2 / n + '/'; import { a } from './a.mts';",
+        'export const half = n / 2, slash = "/"; import { b } from \'./b.mts\';',
+        "export const mean = (n + 1) / 2 + '/'; import { c } from './c.mts';",
+        'export const used = [a, b, c];',
+    ].join('\n'), { 'a.mts': mod('a'), 'b.mts': mod('b'), 'c.mts': mod('c') });
+    for (const f of ['a.mts', 'b.mts', 'c.mts']) assert.ok(await hashed(env, f), `${f} is hashed`);
+});
+
+test('a slash where an expression starts begins a regex literal, a slash in a character class included', async () => {
+    // Read as a division, or ended at the slash in the class, each regex literal would open a template literal at its backtick.
+    const env = loop([
+        'const ticked = (s: string) => /[/`]/.test(s);',
+        "import { a } from './a.mts';",
+        'function quoted(s: string) {',
+        '    return /`/.test(s);',
+        '}',
+        "import { b } from './b.mts';",
+        'export const used = [ticked, quoted, a, b];',
+    ].join('\n'), { 'a.mts': mod('a'), 'b.mts': mod('b') });
+    for (const f of ['a.mts', 'b.mts']) assert.ok(await hashed(env, f), `${f} is hashed`);
+});
+
+test('a template literal is skipped, its ${} nesting included, and an import in it is no import', async () => {
+    const env = loop(["export const SHEET = `", "import './s.mts';", "${{ tick: '`' }.tick}`;", "export const NESTED = `${`${'}'}`}`; import { n } from './n.mts';", 'export const used = n;'].join('\n'), {
+        's.mts': mod('s'),
+        'n.mts': mod('n'),
+    });
+    assert.equal(await hashed(env, 's.mts'), false, 's.mts is not hashed');
+    assert.ok(await hashed(env, 'n.mts'), 'n.mts is hashed');
+});
